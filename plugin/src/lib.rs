@@ -8,6 +8,9 @@
 //! The process that starts the server owns it and stops it at its end; its PID is in `tenma-owner`. A
 //! second process on the same directory while the owner lives (a command-line task next to the dev
 //! server) only borrows the server and leaves it running.
+//!
+//! The owner watches its server: one that dies (a crash, its binaries on a disk that went away for a
+//! moment) starts again on the same port, so the app's connections find it there.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -17,6 +20,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tenma_plugin::{LOG_INFO, LOG_WARNING, Plugin, Reply, api};
@@ -40,6 +45,10 @@ const DATABASE: &str = "postgres";
 const PASSWORD_FILE: &str = "tenma-password";
 /// The PID of the process that stops the server when it ends.
 const OWNER_FILE: &str = "tenma-owner";
+/// How often the owner looks whether its server still runs
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// tenma ends: the server stops on purpose and must not start again
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 struct Running {
     binaries: PathBuf,
@@ -141,7 +150,7 @@ fn start(input: &[u8]) -> Result<String, String> {
             // Left by a process that is gone (a restart in watch mode, a crash): this one takes it over
             None => (port, false),
         },
-        None => (launch(&binaries, &data)?, false),
+        None => (launch(&binaries, &data, None)?, false),
     };
     if !borrowed {
         fs::write(data.join(OWNER_FILE), std::process::id().to_string())
@@ -155,8 +164,42 @@ fn start(input: &[u8]) -> Result<String, String> {
         database: DATABASE,
     };
     let json = to_json(&server)?;
+    if !borrowed {
+        watch(binaries.clone(), data.clone(), port);
+    }
     *running = Some(Running { binaries, data, server, borrowed });
     Ok(json)
+}
+
+/// Starts the server again whenever its postmaster is gone, until tenma ends. A start that fails
+/// (the binaries still missing) is tried again at the next look.
+fn watch(binaries: PathBuf, data: PathBuf, port: u16) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(WATCH_EVERY);
+        if STOPPING.load(Ordering::Relaxed) {
+            return;
+        }
+        if postmaster_alive(&data) {
+            continue;
+        }
+        api().log(LOG_WARNING, "postgres: the server is gone, starting it again");
+        if let Err(message) = launch(&binaries, &data, Some(port)) {
+            api().log(LOG_WARNING, &message);
+        }
+    });
+}
+
+/// Whether the postmaster of line 1 of postmaster.pid still lives.
+fn postmaster_alive(data: &Path) -> bool {
+    let Ok(pid) = fs::read_to_string(data.join("postmaster.pid")) else {
+        return false;
+    };
+    let Some(pid) = pid.lines().next().and_then(|line| line.trim().parse::<libc::pid_t>().ok()) else {
+        return false;
+    };
+    // Signal 0 only asks whether the process exists; EPERM means it does, under another user
+    (unsafe { libc::kill(pid, 0) }) == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// `initdb` with a fresh password, so only this app can log in, even from another local user.
@@ -194,13 +237,16 @@ fn create(binaries: &Path, data: &Path) -> Result<(), String> {
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())
 }
 
-/// Starts the server on a free port and waits until it accepts connections.
-fn launch(binaries: &Path, data: &Path) -> Result<u16, String> {
+/// Starts the server on $port, or a free one, and waits until it accepts connections.
+fn launch(binaries: &Path, data: &Path, port: Option<u16>) -> Result<u16, String> {
     // ponytail: another process may take the port between here and the start; the start fails then
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map_err(|error| error.to_string())?
-        .port();
+    let port = match port {
+        Some(port) => port,
+        None => TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map_err(|error| error.to_string())?
+            .port(),
+    };
     let options = format!(
         "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
     );
@@ -245,6 +291,7 @@ fn living_owner(data: &Path) -> Option<u32> {
 /// cancelled (`fast`), the data is safe.
 // ponytail: the owner stops the server even while a borrower still uses it; count borrowers if that bites
 extern "C" fn shutdown() {
+    STOPPING.store(true, Ordering::Relaxed);
     let running = SERVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(running) = running.as_ref() else {
         return;

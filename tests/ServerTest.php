@@ -86,11 +86,19 @@ final class ServerTest extends TestCase
         self::assertSame((string) getmypid(), file_get_contents($this->data . '/tenma-owner'));
     }
 
+    public function testStartsAServerThatDiedAgainOnItsPort(): void
+    {
+        // The fixture asks on the port the app got at the start, after killing the postmaster there
+        [, $sum] = $this->query('revive.php');
+
+        self::assertSame('2', $sum);
+    }
+
     /** @return list<string> the port and the answer */
-    private function query(): array
+    private function query(string $fixture = 'query.php'): array
     {
         $command = 'tenma --plugin ' . escapeshellarg((string) self::plugin()) . ' '
-            . escapeshellarg(__DIR__ . '/Fixtures/query.php') . ' ' . escapeshellarg($this->data) . ' 2>&1';
+            . escapeshellarg(__DIR__ . "/Fixtures/$fixture") . ' ' . escapeshellarg($this->data) . ' 2>&1';
         exec($command, $output, $status);
         self::assertSame(0, $status, implode("\n", $output));
 
